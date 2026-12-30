@@ -134,6 +134,73 @@ else
 fi
 
 echo
+# -- 6. The generator and the template agree -----------------------------------
+# The download is now one file: index.html splices rungs into
+# arduino/ethology_template/ethology_template.ino. Every guard and action name in
+# BEHAVIOR_CODE has to exist as a function in that template, and the template has
+# to carry the two markers the splice targets. Rename a function in one place and
+# the generated sketch stops compiling on the student's machine, not here.
+echo "Flat template"
+TPL="$ROOT/arduino/ethology_template/ethology_template.ino"
+tpl_ok=1
+if [[ ! -f "$TPL" ]]; then
+    bad "no template at arduino/ethology_template/ethology_template.ino"; tpl_ok=0
+else
+    for m in "// ===== BEGIN HIERARCHY =====" "// ===== END HIERARCHY ====="; do
+        grep -qF "$m" "$TPL" || { bad "template is missing: $m"; tpl_ok=0; }
+    done
+    # Names the app will emit, read straight out of BEHAVIOR_CODE.
+    NAMES=$(sed -n '/^const BEHAVIOR_CODE/,/^};/p' "$ROOT/index.html" \
+            | grep -oP '"\K[a-zA-Z]+(?=\(\)")' | sort -u)
+    for n in $NAMES; do
+        grep -qP "^(void|bool|int) $n\(" "$TPL" \
+            || { bad "BEHAVIOR_CODE names $n(), which the template does not define"; tpl_ok=0; }
+    done
+    grep -qP '^\s*return map\(raw, 0, 1023, \d+, \d+\);$' "$TPL" \
+        || { bad "template has no readLight() map line for the light setting to rewrite"; tpl_ok=0; }
+    # index.html carries a copy of the template so the page works off the disk
+    # with no web server. A stale copy is silent: students download old code
+    # and nothing warns anyone. Re-run tools/embed-template.py to fix.
+    python3 - "$ROOT" <<'EMB'
+import io, os, sys
+root = sys.argv[1]
+tpl  = io.open(os.path.join(root,"arduino","ethology_template","ethology_template.ino"), encoding="utf-8").read()
+html = io.open(os.path.join(root,"index.html"), encoding="utf-8").read()
+OPEN = '<script type="text/plain" id="sketch-template">'
+if OPEN not in html:
+    sys.exit("index.html has no sketch-template block")
+a = html.index(OPEN) + len(OPEN)
+b = html.index("</script>", a)
+sys.exit(0 if html[a:b].strip() == tpl.strip() else
+         "embedded template differs from the .ino - run tools/embed-template.py")
+EMB
+    if [[ $? -ne 0 ]]; then
+        bad "index.html's embedded copies are stale"; tpl_ok=0
+    fi
+    # The BLE receiver is spliced into the template at anchors that already
+    # exist in it. A renamed or duplicated anchor splices into the wrong place.
+    HAR="$ROOT/arduino/ethology_template/ble_harness.inc"
+    [[ -f "$HAR" ]] || { bad "no ble_harness.inc"; tpl_ok=0; }
+    while IFS= read -r anchor; do
+        n=$(grep -cF "$anchor" "$TPL")
+        [[ "$n" == "1" ]] || { bad "BLE anchor appears $n times in the template: $anchor"; tpl_ok=0; }
+    done <<ANCHORS
+#include <Servo.h>
+void setup() {
+    Serial.println("Ethology robot ready.");
+ANCHORS
+    # Everything the harness calls must exist in the template.
+    for f in frontBumperHit backBumperHit objectNear lightOffToOneSide \
+             escapeFrontCollision escapeBackCollision avoidObject approachObject \
+             approachLight avoidLight cruiseStraight cruiseArc; do
+        grep -qP "^(void|bool) $f\(" "$TPL" \
+            || { bad "ble_harness.inc calls $f(), absent from the template"; tpl_ok=0; }
+    done
+    grep -qF 'const char* ROBOT_NAME = "RobotA";' "$HAR" \
+        || { bad "harness has no ROBOT_NAME line for the picker to set"; tpl_ok=0; }
+    [[ $tpl_ok -eq 1 ]] && pass "$(echo "$NAMES" | wc -w | tr -d ' ') generated names resolve, markers and light line present"
+fi
+
 if [[ $fail -eq 0 ]]; then
     echo "All checks passed."
 else
