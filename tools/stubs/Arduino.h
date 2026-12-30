@@ -26,6 +26,10 @@ struct String : std::string {
   String(int v){char b[24];snprintf(b,sizeof b,"%d",v);assign(b);}
   int indexOf(char c) const { auto p=find(c); return p==npos?-1:(int)p; }
   int indexOf(const char* s) const { auto p=find(s); return p==npos?-1:(int)p; }
+  // Arduino's String carries fromIndex overloads of both; without them this
+  // stub rejects code that compiles on the board.
+  int indexOf(char c, unsigned int from) const { auto p=find(c,from); return p==npos?-1:(int)p; }
+  int indexOf(const char* s, unsigned int from) const { auto p=find(s,from); return p==npos?-1:(int)p; }
   String substring(int a) const { return String(substr(a)); }
   String substring(int a,int b) const { return String(substr(a,b-a)); }
   int toInt() const { return atoi(c_str()); }

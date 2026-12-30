@@ -6,6 +6,44 @@ Changelog (keepachangelog.com); version numbers follow the rules in
 
 ## [Unreleased]
 
+## [2.0.0] — 2026-12-30
+
+Students taught with v1 found the class structure made the generated code hard
+to read. The sketch is now one file with no classes.
+
+### Changed
+
+- **The download is a single `.ino`, not a sketch folder.** No ZIP, no bundled
+  firmware sources, no `PAWConfig.h`. One file, one translation unit.
+- **Generated sketches are flat.** `EthologyRobot`, `Robot` and the `Cog*`
+  classes are gone from everything the builder produces. All eight behaviours,
+  the sensor reads and `drive()` are plain functions in the sketch: 2,906 lines
+  across 20 files became 531 in one.
+- **The BLE receiver is also one file**, assembled from the same template, so
+  no behaviour exists in two places.
+- The light-sensor setting rewrites a line of code in `readLight()` instead of
+  stamping a `#define` into a header.
+- `index.html` carries the sketch template inside it, so the page works opened
+  straight from disk with no web server.
+
+### Fixed
+
+- **`approachLight()` turned away from light, and `avoidLight()` turned toward
+  it** — the two functions held each other's bodies. Present in every prior
+  version. Found by a student, confirmed on hardware.
+- **`Robot::halt()` drove backward at 25% instead of stopping.** A tick where
+  no rung fired left the robot reversing. The flat sketch writes true neutral.
+- `CogProximity`'s documented range was wrong: it reads 60 down to 18 cm, not
+  the `[10, 80]` its header claimed.
+- The back bumpers are wired and confirmed on D8 (left) and D7 (right), so
+  `escape_back` is live.
+
+### Breaking
+
+Anything downloaded from v1 is a folder of class-based sources and keeps
+working, but it shares no code with v2. A v1 BLE receiver will not accept
+hierarchies from this version's page without being reflashed.
+
 ## [1.0.1] — 2026-09-22
 
 ### Changed

@@ -303,7 +303,7 @@ footer.colophon {
          then send; or skip Bluetooth and download the sketch folder. -->
     <button class="btn" id="btn-ble">BLE receiver sketch</button>
     <button class="btn accent" id="btn-send">Send over BLE</button>
-    <button class="btn" id="btn-download">Download sketch folder</button>
+    <button class="btn" id="btn-download">Download sketch</button>
     <button class="btn" id="btn-copy">Copy code</button>
     <span class="spacer"></span>
     <button class="btn danger" id="btn-clear">Clear all</button>
@@ -329,6 +329,890 @@ footer.colophon {
     <span class="build" id="build-line">build 2026-09-22.1856</span>
   </footer>
 </div>
+
+<script type="text/plain" id="sketch-template">
+/* ═════════════════════════════════════════════════════════════════════════════
+   ETHOLOGY ROBOT — the whole program, in one file
+
+   Everything this robot can do is in this file. There are no other files, no
+   classes to open, and nothing hidden anywhere. If you want to know what the
+   robot does when it hits a wall, scroll down to escapeFrontCollision() and
+   read it. That is the whole answer.
+
+   ── HOW TO READ IT ───────────────────────────────────────────────────────────
+
+   Start at loop(), at the very bottom. It is a short list of questions and it
+   is the entire decision the robot makes. Everything above it exists only so
+   that loop() can be that short.
+
+   The file is in the order the robot works in:
+
+       1. PINS           which wire goes where
+       2. TUNING         the numbers you will want to change
+       3. SENSE          reading the world
+       4. ACT            moving the wheels
+       5. QUESTIONS      the yes/no checks the robot asks
+       6. BEHAVIOURS     what it does about the answers
+       7. setup / loop   the program itself
+
+   ── THE IDEA ─────────────────────────────────────────────────────────────────
+
+   The robot checks a short list of questions, in order, every tick. The FIRST
+   question that answers yes decides what it does, and the rest of the list is
+   ignored for that tick. That is the whole architecture: an ordered list where
+   the top wins.
+
+   So the ORDER of the rungs in loop() matters more than any single behaviour.
+   Move escapeFrontCollision() to the bottom and the robot will happily grind
+   against a wall while it follows a light, because something above it answered
+   yes first.
+
+   ── EVERY BEHAVIOUR IS HERE, NOT JUST THE ONES IN USE ────────────────────────
+
+   This file contains all eight behaviours even though loop() only uses some of
+   them. That is deliberate. You are allowed to read code the robot is not
+   currently running, and swapping a behaviour into the hierarchy should not
+   require downloading a different sketch.
+
+   ── WHICH WAY DOES IT TURN? ──────────────────────────────────────────────────
+
+   Every turn in this file follows one rule, and the rule was established by
+   WATCHING THE ROBOT, not by reasoning about the numbers:
+
+       drive(+, -, seconds)      rotates RIGHT, clockwise seen from above
+       drive(-, +, seconds)      rotates LEFT, anticlockwise
+
+   So drive(40, -40, 0.5) spins right for half a second.
+
+   When both numbers have the SAME sign the robot arcs instead of spinning:
+
+       drive( 80,  80, t)        straight forward
+       drive( 50,  70, t)        forward, curving LEFT   (left wheel slower)
+       drive(-40, -80, t)        reversing, front swings RIGHT
+
+   Read any behaviour below against this rule and you can tell what it does
+   without running it. That is worth more than it sounds. approachLight() had
+   its two turns backwards for months, in every version of this robot, and
+   nobody caught it by reading the numbers — a lamp and thirty seconds caught
+   it. If you change a turn, watch it.
+   ═════════════════════════════════════════════════════════════════════════════ */
+
+#include <Servo.h>
+
+
+/* ═══ 1. PINS ═════════════════════════════════════════════════════════════════
+   Which physical wire is plugged into which pin on the board.             */
+
+const int LEFT_SERVO_PIN  = 6;
+const int RIGHT_SERVO_PIN = 5;
+
+const int LEFT_LIGHT_PIN  = A2;
+const int RIGHT_LIGHT_PIN = A3;
+
+const int LEFT_PROX_PIN   = A0;
+const int RIGHT_PROX_PIN  = A1;
+
+// Bumpers are switches. INPUT_PULLUP holds the pin HIGH until the switch
+// closes, so a PRESSED bumper reads 0 and an untouched one reads 1. That is
+// backwards from what you would guess, and it is why the checks below compare
+// against 0 rather than 1.
+const int LEFT_FRONT_BUMP_PIN  = 4;
+const int RIGHT_FRONT_BUMP_PIN = 2;
+
+// The back bumpers. Wired and confirmed: back LEFT on D8, back RIGHT on D7.
+//
+// Worth knowing if you ever rewire them: an unconnected INPUT_PULLUP pin reads
+// 1, the same as a bumper that is not pressed. So a loose wire here does not
+// fail loudly — escape_back just never fires, which looks exactly like a robot
+// ignoring you. Press each one and watch the Serial Monitor before assuming.
+const int LEFT_BACK_BUMP_PIN  = 8;
+const int RIGHT_BACK_BUMP_PIN = 7;
+
+
+/* ═══ 2. TUNING ═══════════════════════════════════════════════════════════════
+   The numbers worth changing. Every one of these was found by running the
+   robot and watching it, not by calculation. Change them the same way.    */
+
+// How close something has to be, in centimetres, before the robot calls it
+// "near". Proximity readings only ever run from 60 down to 18, so a threshold
+// above 60 means ALWAYS near and below 18 means NEVER near.
+const int PROX_THRESHOLD = 35;
+
+// How lopsided the light has to be before the robot calls it "off to one
+// side". This is a DIFFERENCE between the two light sensors, not a brightness.
+// Lower it and the robot chases faint differences; raise it and it ignores
+// all but a strong lamp.
+const int LIGHT_THRESHOLD = 25;
+
+// Wheel speeds, as a percentage of full speed.
+const int CRUISE_SPEED    = 80;
+const int ARC_INNER_SPEED = 50;   // the wheel on the inside of a turn
+const int ARC_OUTER_SPEED = 70;   // the wheel on the outside
+
+// How long each move lasts, in seconds.
+const float CRUISE_SECONDS = 0.1;   // one tick of driving straight
+const float TURN_SECONDS   = 0.5;   // one deliberate turn
+const float ESCAPE_SECONDS = 1.2;   // backing away from a collision
+
+// A cruise arc holds its direction for a random stretch inside this range, in
+// milliseconds. Without this the robot re-picked a direction ten times a
+// second and the turns cancelled out, which looked exactly like driving
+// straight.
+const unsigned long ARC_HOLD_MIN_MS = 700;
+const unsigned long ARC_HOLD_MAX_MS = 1900;
+
+
+/* ═══ 3. SENSE ════════════════════════════════════════════════════════════════
+   Reading the world. Each tick we read every sensor once and store the answer
+   in one of these variables, so that every behaviour in a single tick is
+   deciding from the SAME readings.                                        */
+
+int leftLight  = 0;    // 0 = dark, 100 = bright
+int rightLight = 0;
+int lightGradient = 0; // rightLight - leftLight. Positive means brighter right.
+
+int leftProx  = 60;    // centimetres, 60 = nothing there, 18 = touching
+int rightProx = 60;
+
+int leftFrontBump  = 1;   // 1 = not pressed, 0 = pressed
+int rightFrontBump = 1;
+int leftBackBump   = 1;
+int rightBackBump  = 1;
+
+
+// Turn a light sensor's raw 0..1023 reading into 0 = dark, 100 = bright.
+//
+// TWO KINDS OF LIGHT SENSOR EXIST and they read opposite ways round. This
+// line is written for the sensor where a HIGH raw reading means DARK. If the
+// Serial Monitor shows a LOW number for the sensor you are shining a lamp on,
+// you have the other kind — swap the last two numbers in the map() below.
+//
+// Nothing else in the file needs to change, because everything below works in
+// "0 = dark, 100 = bright" and nothing below reads the raw value.
+int readLight(int pin) {
+    int raw = analogRead(pin);
+    return map(raw, 0, 1023, 100, 0);
+}
+
+
+// Turn a proximity sensor's raw reading into rough centimetres.
+//
+// The sensor is not linear and not trustworthy at the extremes, so the raw
+// value is first clamped into the band where it means anything (120..720) and
+// then mapped onto 60..18 cm. Note that the output runs DOWNWARD: a big raw
+// reading means something is close.
+//
+// It never returns 0 and never returns more than 60, so do not write a check
+// waiting for either.
+int readProximity(int pin) {
+    int raw = analogRead(pin);
+    int clamped = constrain(raw, 120, 720);
+    return map(clamped, 120, 720, 60, 18);
+}
+
+
+// Read every sensor once and store the answers.
+void readSensors() {
+    // Stop the wheels first, for two reasons. A servo latches: it keeps doing
+    // whatever it was last told until something tells it otherwise, so without
+    // this, "no behaviour applies" would mean "carry on regardless". And a
+    // running motor injects electrical noise into analogRead().
+    stopWheels();
+
+    leftLight  = readLight(LEFT_LIGHT_PIN);
+    rightLight = readLight(RIGHT_LIGHT_PIN);
+    lightGradient = rightLight - leftLight;
+
+    leftProx  = readProximity(LEFT_PROX_PIN);
+    rightProx = readProximity(RIGHT_PROX_PIN);
+
+    leftFrontBump  = digitalRead(LEFT_FRONT_BUMP_PIN);
+    rightFrontBump = digitalRead(RIGHT_FRONT_BUMP_PIN);
+    leftBackBump   = digitalRead(LEFT_BACK_BUMP_PIN);
+    rightBackBump  = digitalRead(RIGHT_BACK_BUMP_PIN);
+}
+
+
+/* ═══ 4. ACT ══════════════════════════════════════════════════════════════════
+   Moving the wheels. Every behaviour in this file moves the robot by calling
+   drive(), and drive() is the only place in the program that talks to the
+   servos.                                                                 */
+
+Servo leftWheel;
+Servo rightWheel;
+
+// The pulse width, in microseconds, at which each wheel does NOT turn.
+//
+// These are continuous rotation servos: they take a pulse width and spin, and
+// somewhere in the middle is a width at which they sit still. 1500 is the
+// nominal value and a fine starting point, but it is not a fact about your
+// particular servos — a measured pair sat still anywhere from 1500 to 1600.
+// If the robot creeps while stopped, measure yours and change these.
+const int LEFT_NEUTRAL_US  = 1500;
+const int RIGHT_NEUTRAL_US = 1500;
+
+// How far either side of neutral a 100% command reaches.
+const int SPAN_US = 600;
+
+
+// Drive both wheels at a percentage of full speed, and hold for `seconds`.
+//
+// Range is -100 to 100. Positive is forward, negative is reverse, 0 is stopped.
+//
+//     drive( 80,  80, 0.1)    straight forward
+//     drive( 40, -40, 0.5)    spin RIGHT (clockwise)
+//     drive(-40,  40, 0.5)    spin LEFT  (anticlockwise)
+//
+// ── WHY THE TWO LINES BELOW LOOK DIFFERENT ──────────────────────────────────
+//
+// One line ADDS to neutral and the other SUBTRACTS. That is not a mistake.
+//
+// The two servos are mounted facing opposite directions, because they are on
+// opposite sides of the robot. A pulse that spins the left wheel forward spins
+// the right wheel backward, since "forward" is a different physical direction
+// for each of them. Flipping the sign on one side is what makes
+// drive(80, 80, t) mean "both wheels drive the robot forward" instead of
+// "the robot spins on the spot".
+//
+// Everything above this function works in forward-is-positive and never has to
+// think about it. This is the one place in the program that knows.
+void drive(int leftPercent, int rightPercent, float seconds) {
+    leftPercent  = constrain(leftPercent,  -100, 100);
+    rightPercent = constrain(rightPercent, -100, 100);
+
+    int leftMicros  = LEFT_NEUTRAL_US  + (leftPercent  * SPAN_US) / 100;
+    int rightMicros = RIGHT_NEUTRAL_US - (rightPercent * SPAN_US) / 100;
+
+    // Never ask a servo for a pulse outside what it can take.
+    leftMicros  = constrain(leftMicros,  900, 2100);
+    rightMicros = constrain(rightMicros, 900, 2100);
+
+    leftWheel.writeMicroseconds(leftMicros);
+    rightWheel.writeMicroseconds(rightMicros);
+
+    if (seconds > 0.0) {
+        delay((unsigned long)(seconds * 1000.0));
+    }
+}
+
+
+// Hold both wheels still. This writes the neutral pulse width, which is what
+// actually stops a continuous rotation servo.
+void stopWheels() {
+    leftWheel.writeMicroseconds(LEFT_NEUTRAL_US);
+    rightWheel.writeMicroseconds(RIGHT_NEUTRAL_US);
+}
+
+
+/* ═══ 5. QUESTIONS ════════════════════════════════════════════════════════════
+   Each of these answers one yes-or-no question about the readings taken this
+   tick. They only ever LOOK at the world; none of them move the robot.
+
+   loop() asks them in order, and the first yes wins.                       */
+
+// Has either FRONT bumper been pressed? Remember: pressed reads 0.
+bool frontBumperHit() {
+    if (leftFrontBump == 0 || rightFrontBump == 0) {
+        return true;
+    }
+    return false;
+}
+
+// Has either BACK bumper been pressed? See the warning in the pins section:
+// on an unwired robot this always answers no.
+bool backBumperHit() {
+    if (leftBackBump == 0 || rightBackBump == 0) {
+        return true;
+    }
+    return false;
+}
+
+// Is anything close on either side?
+bool objectNear() {
+    if (leftProx <= PROX_THRESHOLD || rightProx <= PROX_THRESHOLD) {
+        return true;
+    }
+    return false;
+}
+
+// Is the light clearly stronger on one side than the other?
+//
+// abs() throws away WHICH side, because this question is only "is it
+// lopsided at all". The behaviours that act on it look at the sign itself.
+bool lightOffToOneSide() {
+    if (abs(lightGradient) >= LIGHT_THRESHOLD) {
+        return true;
+    }
+    return false;
+}
+
+
+/* ═══ 6. BEHAVIOURS ═══════════════════════════════════════════════════════════
+   What the robot does. One function per behaviour, each short enough to read
+   in a single glance.
+
+   They come in pairs that differ only in which way they turn: avoid and
+   approach, for objects and for light. Compare a pair side by side and the
+   turning rule at the top of this file is doing all the work.             */
+
+
+// ── COLLISION ───────────────────────────────────────────────────────────────
+
+// Back away from whatever we just ran into.
+void escapeFrontCollision() {
+    bool left  = (leftFrontBump  == 0);
+    bool right = (rightFrontBump == 0);
+
+    if (left && right) {
+        // Pinned head-on. Backing straight out leaves the robot still facing
+        // the obstacle, so it drives into it again. Spin instead, for twice
+        // as long, to be sure it is pointing somewhere else.
+        drive(-100, 100, ESCAPE_SECONDS * 2);
+    }
+    else if (left) {
+        // Hit on the LEFT, so reverse with the front swinging RIGHT, away.
+        drive(-40, -80, ESCAPE_SECONDS);
+    }
+    else if (right) {
+        drive(-80, -40, ESCAPE_SECONDS);
+    }
+}
+
+
+// Something hit us from behind, so drive forward out of it.
+void escapeBackCollision() {
+    drive(100, 100, ESCAPE_SECONDS);
+}
+
+
+// ── OBJECTS ─────────────────────────────────────────────────────────────────
+
+// Turn away from something close, before touching it.
+void avoidObject() {
+    if (rightProx <= PROX_THRESHOLD) {
+        drive(-40, 40, TURN_SECONDS);      // object right -> spin LEFT, away
+    }
+    else if (leftProx <= PROX_THRESHOLD) {
+        drive(40, -40, TURN_SECONDS);      // object left  -> spin RIGHT, away
+    }
+}
+
+
+// Steer toward something close.
+//
+// Note that this one ARCS rather than spinning: it keeps driving forward while
+// it turns, because stopping to rotate toward an object you are approaching
+// wastes the approach. The both-sides case drives straight, because an object
+// dead ahead needs no steering — without that case, an object centred in front
+// of the robot falls through every branch and nothing happens.
+void approachObject() {
+    bool right = (rightProx <= PROX_THRESHOLD);
+    bool left  = (leftProx  <= PROX_THRESHOLD);
+
+    if (right && left) {
+        drive(CRUISE_SPEED, CRUISE_SPEED, CRUISE_SECONDS);
+    }
+    else if (right) {
+        drive(60, 40, CRUISE_SECONDS);     // object right -> curve RIGHT, toward
+    }
+    else if (left) {
+        drive(40, 60, CRUISE_SECONDS);     // object left  -> curve LEFT, toward
+    }
+}
+
+
+// ── LIGHT ───────────────────────────────────────────────────────────────────
+//
+// lightGradient is rightLight minus leftLight, so a POSITIVE gradient means
+// the right side is brighter.
+//
+// These two functions are mirror images, and in the original firmware they
+// were accidentally each other's: approachLight fled the lamp and avoidLight
+// chased it, for months, in every version. The turning rule at the top of this
+// file is what makes the difference readable. Use it, and still watch.
+
+// Turn toward the brighter side.
+void approachLight() {
+    if (lightGradient >= LIGHT_THRESHOLD) {
+        drive(40, -40, TURN_SECONDS);      // brighter right -> spin RIGHT, toward
+    }
+    else if (lightGradient <= -LIGHT_THRESHOLD) {
+        drive(-40, 40, TURN_SECONDS);      // brighter left  -> spin LEFT,  toward
+    }
+}
+
+
+// Turn away from the brighter side.
+void avoidLight() {
+    if (lightGradient >= LIGHT_THRESHOLD) {
+        drive(-40, 40, TURN_SECONDS);      // brighter right -> spin LEFT,  away
+    }
+    else if (lightGradient <= -LIGHT_THRESHOLD) {
+        drive(40, -40, TURN_SECONDS);      // brighter left  -> spin RIGHT, away
+    }
+}
+
+
+// ── CRUISE ──────────────────────────────────────────────────────────────────
+// Cruise behaviours ask nothing, so whichever one you use always applies. That
+// is why a cruise belongs at the BOTTOM of a hierarchy: put it anywhere else
+// and nothing below it can ever run.
+
+// Drive straight.
+void cruiseStraight() {
+    drive(CRUISE_SPEED, CRUISE_SPEED, CRUISE_SECONDS);
+}
+
+
+// Wander in long, lazy arcs, switching direction every so often.
+//
+// These two variables REMEMBER something between ticks, which makes this the
+// only behaviour in the file with a memory.
+bool arcGoesLeft = true;
+unsigned long arcUntilMs = 0;
+
+void cruiseArc() {
+    if (millis() >= arcUntilMs) {
+        arcGoesLeft = (random(2) == 0);
+        arcUntilMs  = millis() + random(ARC_HOLD_MIN_MS, ARC_HOLD_MAX_MS + 1);
+    }
+
+    if (arcGoesLeft) {
+        drive(ARC_INNER_SPEED, ARC_OUTER_SPEED, CRUISE_SECONDS);
+    }
+    else {
+        drive(ARC_OUTER_SPEED, ARC_INNER_SPEED, CRUISE_SECONDS);
+    }
+}
+
+
+/* ═══ 7. THE PROGRAM ══════════════════════════════════════════════════════════ */
+
+void setup() {
+    Serial.begin(9600);
+
+    pinMode(LEFT_FRONT_BUMP_PIN,  INPUT_PULLUP);
+    pinMode(RIGHT_FRONT_BUMP_PIN, INPUT_PULLUP);
+    pinMode(LEFT_BACK_BUMP_PIN,   INPUT_PULLUP);
+    pinMode(RIGHT_BACK_BUMP_PIN,  INPUT_PULLUP);
+
+    leftWheel.attach(LEFT_SERVO_PIN);
+    rightWheel.attach(RIGHT_SERVO_PIN);
+    stopWheels();
+
+    // Random arc directions are only random if the generator starts somewhere
+    // unpredictable. An unconnected analog pin picks up electrical noise,
+    // which is good enough for this.
+    randomSeed(analogRead(A5));
+
+    Serial.println("Ethology robot ready.");
+}
+
+
+// Print the readings a few times a second, so you can see what the robot saw.
+// Ten lines a second is unreadable, so this is deliberately slowed down.
+unsigned long lastPrintMs = 0;
+
+void reportSensors() {
+    if (millis() - lastPrintMs < 250) {
+        return;
+    }
+    lastPrintMs = millis();
+
+    char line[96];
+    snprintf(line, sizeof(line),
+             "light L%d R%d (grad %d)  prox L%d R%d cm  bumpF L%d R%d  bumpB L%d R%d",
+             leftLight, rightLight, lightGradient,
+             leftProx, rightProx,
+             leftFrontBump, rightFrontBump,
+             leftBackBump, rightBackBump);
+    Serial.println(line);
+}
+
+
+void loop() {
+    readSensors();
+    reportSensors();
+
+    /* The Hierarchy Builder replaces the rungs between the two markers below,
+       and changes nothing else in this whole file.
+
+       Read them as a list of questions asked from the top down. The first one
+       that answers yes runs its behaviour, and `else` stops every question
+       below it from even being asked this tick.
+
+       The last rung is a plain `else`, with no question. That is the behaviour
+       that runs when nothing else applied, so there is always something to do.
+
+       TO CHANGE THE ROBOT BY HAND: reorder these rungs, or swap in any
+       behaviour from section 6. Every one of them is already in this file. */
+
+    // ===== BEGIN HIERARCHY =====
+    if (frontBumperHit()) {
+        escapeFrontCollision();
+    }
+    else if (objectNear()) {
+        avoidObject();
+    }
+    else if (lightOffToOneSide()) {
+        approachLight();
+    }
+    else {
+        cruiseStraight();
+    }
+    // ===== END HIERARCHY =====
+}
+</script>
+<script type="text/plain" id="ble-harness">
+/* ═══ BLUETOOTH ═══════════════════════════════════════════════════════════════
+   This section is added by the Hierarchy Builder when it writes a BLE receiver
+   sketch. It is NOT in the sketch you download to upload by hand.
+
+   What it changes: instead of the hierarchy being written into loop() as a
+   chain of if/else rungs, the robot waits for one to arrive over Bluetooth and
+   then runs whatever it was sent.
+
+   Everything else — the sensors, drive(), and all eight behaviours — is the
+   same code as the downloaded sketch, from the same file. There is no second
+   copy of a behaviour anywhere.
+
+   ── A WARNING ABOUT READING THIS ────────────────────────────────────────────
+
+   loop() below cannot tell you what the robot does, because the robot does not
+   know until it is told. That is the price of sending hierarchies over the
+   air, and it is why the sketch you download does NOT work this way: a
+   hierarchy you can read in loop() is worth more than one you can change
+   without a cable.
+   ═════════════════════════════════════════════════════════════════════════════ */
+
+// Which robot this is. The picker in the Hierarchy Builder sets it, and the
+// browser only talks to a robot advertising the name it asked for. Two robots
+// with the same name in one room is the classic way to lose a lab period.
+const char* ROBOT_NAME = "RobotA";
+
+BLEService        pawService ("19b20000-e8f2-537e-4f6c-d104768a1214");
+BLECharacteristic cmdChar    ("19b20001-e8f2-537e-4f6c-d104768a1214",
+                              BLEWrite, 256);
+BLECharacteristic dataChar   ("19b20002-e8f2-537e-4f6c-d104768a1214",
+                              BLERead | BLENotify, 128);
+
+
+/* ── The eight behaviours, by name ───────────────────────────────────────────
+   The browser sends a list of names. These two functions are the only place
+   that maps a name onto code, and the order here must match BEHAVIOUR_NAMES.  */
+
+enum Behaviour {
+    B_ESCAPE_FRONT = 0,
+    B_ESCAPE_BACK,
+    B_AVOID_OBJECT,
+    B_APPROACH_OBJECT,
+    B_APPROACH_LIGHT,
+    B_AVOID_LIGHT,
+    B_CRUISE_STRAIGHT,
+    B_CRUISE_ARC,
+    B_COUNT
+};
+
+const char* BEHAVIOUR_NAMES[B_COUNT] = {
+    "escape_front",
+    "escape_back",
+    "avoid_object",
+    "approach_object",
+    "approach_light",
+    "avoid_light",
+    "cruise_straight",
+    "cruise_arc"
+};
+
+// Does this behaviour want to run right now? Cruise behaviours ask nothing, so
+// they always say yes — which is why one of them belongs last.
+bool guardFor(int b) {
+    switch (b) {
+        case B_ESCAPE_FRONT:    return frontBumperHit();
+        case B_ESCAPE_BACK:     return backBumperHit();
+        case B_AVOID_OBJECT:    return objectNear();
+        case B_APPROACH_OBJECT: return objectNear();
+        case B_APPROACH_LIGHT:  return lightOffToOneSide();
+        case B_AVOID_LIGHT:     return lightOffToOneSide();
+        case B_CRUISE_STRAIGHT: return true;
+        case B_CRUISE_ARC:      return true;
+        default:                return false;
+    }
+}
+
+void actionFor(int b) {
+    switch (b) {
+        case B_ESCAPE_FRONT:    escapeFrontCollision(); break;
+        case B_ESCAPE_BACK:     escapeBackCollision();  break;
+        case B_AVOID_OBJECT:    avoidObject();          break;
+        case B_APPROACH_OBJECT: approachObject();       break;
+        case B_APPROACH_LIGHT:  approachLight();        break;
+        case B_AVOID_LIGHT:     avoidLight();           break;
+        case B_CRUISE_STRAIGHT: cruiseStraight();       break;
+        case B_CRUISE_ARC:      cruiseArc();            break;
+        default:                                        break;
+    }
+}
+
+int behaviourFromName(const String& name) {
+    for (int i = 0; i < B_COUNT; i++) {
+        if (name == BEHAVIOUR_NAMES[i]) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+
+/* ── The hierarchy that arrived over the air ──────────────────────────────── */
+
+const int MAX_RUNGS = 8;
+int  hierarchy[MAX_RUNGS];
+int  hierarchyLength = 0;
+bool bleRunning      = false;
+int  sessionNumber   = 0;
+
+// Walk the rungs from the top. The first guard that passes runs its behaviour
+// and nothing below it is asked. Same rule as the if/else chain in the
+// downloaded sketch — this just cannot be read off the page.
+// Which behaviour ran on the last tick, for the display. "-" means none did,
+// which is worth seeing: it is what a hierarchy with no cruise rung looks like.
+const char* firingName = "-";
+
+void runHierarchy() {
+    for (int i = 0; i < hierarchyLength; i++) {
+        if (guardFor(hierarchy[i])) {
+            firingName = BEHAVIOUR_NAMES[hierarchy[i]];
+            actionFor(hierarchy[i]);
+            return;
+        }
+    }
+    firingName = "-";
+}
+
+void respond(const String& json) {
+    dataChar.writeValue(json.c_str());
+}
+
+// Pull every quoted string out of the "hierarchy" array, in order.
+//
+// An unrecognised name is an ERROR, not something to skip. Dropping it quietly
+// would run a hierarchy nobody asked for, and the robot would look like it was
+// ignoring one of the behaviours rather than like it had refused the message.
+bool parseHierarchy(const String& src, String& badName) {
+    int open  = src.indexOf('[');
+    int close = src.indexOf(']');
+    if (open < 0 || close <= open) {
+        return false;
+    }
+
+    hierarchyLength = 0;
+    int i = open + 1;
+
+    while (i < close) {
+        int q1 = src.indexOf('"', i);
+        if (q1 < 0 || q1 > close) {
+            break;
+        }
+        int q2 = src.indexOf('"', q1 + 1);
+        if (q2 < 0 || q2 > close) {
+            break;
+        }
+
+        String name = src.substring(q1 + 1, q2);
+        int b = behaviourFromName(name);
+        if (b < 0) {
+            badName = name;
+            return false;
+        }
+        if (hierarchyLength >= MAX_RUNGS) {
+            badName = "too many rungs";
+            return false;
+        }
+
+        hierarchy[hierarchyLength] = b;
+        hierarchyLength++;
+        i = q2 + 1;
+    }
+
+    return hierarchyLength > 0;
+}
+
+
+void handleCommand(const String& raw) {
+    // A run is a one-way door on purpose: once a robot is running a hierarchy,
+    // a second send is refused rather than silently swapping its behaviour
+    // mid-demonstration. Power-cycle to send another.
+    if (bleRunning) {
+        respond("{\"status\":\"busy\",\"session\":\"" + String(sessionNumber) + "\"}");
+        return;
+    }
+
+    String bad = "";
+    if (!parseHierarchy(raw, bad)) {
+        if (bad.length() > 0) {
+            respond("{\"status\":\"error\",\"error\":\"unknown behaviour: " + bad + "\"}");
+        }
+        else {
+            respond("{\"status\":\"error\",\"error\":\"missing or invalid hierarchy\"}");
+        }
+        return;
+    }
+
+    sessionNumber++;
+    bleRunning = true;
+
+    Serial.print("Running hierarchy, session ");
+    Serial.println(sessionNumber);
+
+    respond("{\"status\":\"running\",\"session\":\"" + String(sessionNumber) + "\"}");
+}
+
+
+void bleSetup() {
+    if (!BLE.begin()) {
+        Serial.println("BLE failed to start.");
+        return;
+    }
+
+    BLE.setLocalName(ROBOT_NAME);
+    BLE.setDeviceName(ROBOT_NAME);
+    BLE.setAdvertisedService(pawService);
+    pawService.addCharacteristic(cmdChar);
+    pawService.addCharacteristic(dataChar);
+    BLE.addService(pawService);
+
+    dataChar.writeValue("{\"status\":\"idle\"}");
+    BLE.advertise();
+
+    Serial.print(ROBOT_NAME);
+    Serial.println(" advertising, waiting for a hierarchy.");
+}
+
+
+// Called once per loop(). Re-advertising is driven from here rather than from
+// a disconnect handler, because a handler can be missed and this cannot.
+void bleTick() {
+    BLEDevice central = BLE.central();
+
+    if (central && central.connected()) {
+        if (cmdChar.written()) {
+            int len = cmdChar.valueLength();
+            String raw = "";
+            const uint8_t* bytes = cmdChar.value();
+            for (int i = 0; i < len; i++) {
+                raw += (char)bytes[i];
+            }
+            handleCommand(raw);
+        }
+    }
+}
+
+
+/* ═══ THE DISPLAY ═════════════════════════════════════════════════════════════
+   Deliberately small, and written with plain GFX calls rather than wrapped in
+   a class, so you can read how it works and write your own.
+
+   Three rules make display code on this shield bearable, and all three are
+   visible below:
+
+     1. DRAWING IS SLOW. The screen and drive() share one processor, so
+        repainting everything each tick makes the robot stutter.
+     2. So draw the labels ONCE, in setup, and afterwards repaint only the
+        small rectangle each value sits in.
+     3. Printing text over old text leaves the old pixels showing through.
+        Always fillRect the area in the background colour first, then print.
+
+   Colours are 16-bit RGB565, not the 24-bit hex you may be used to: five bits
+   red, six green, five blue, packed into one number.
+   ═════════════════════════════════════════════════════════════════════════════ */
+
+GigaDisplay_GFX gfx;
+
+const uint16_t C_BG    = 0x0000;   // black
+const uint16_t C_LABEL = 0x4208;   // dim grey
+const uint16_t C_TEXT  = 0xC618;   // light grey
+const uint16_t C_LIVE  = 0x07E0;   // green
+const uint16_t C_WAIT  = 0xFD20;   // amber
+const uint16_t C_NAME  = 0x07FF;   // cyan
+
+// Rotation 1 turns the 480x800 panel on its side, so 800 is across.
+const int SCREEN_W = 800;
+const int LABEL_X  = 20;
+const int VALUE_X  = 320;
+const int ROW_0_Y  = 96;
+const int ROW_H    = 56;
+
+void drawLabel(int row, const char* text) {
+    gfx.setTextSize(3);
+    gfx.setTextColor(C_LABEL);
+    gfx.setCursor(LABEL_X, ROW_0_Y + row * ROW_H);
+    gfx.print(text);
+}
+
+// Erase the old value, then print the new one. Rule 3 in one function.
+void drawValue(int row, const char* text, uint16_t colour) {
+    const int y = ROW_0_Y + row * ROW_H;
+    gfx.fillRect(VALUE_X, y, SCREEN_W - VALUE_X - LABEL_X, 30, C_BG);
+    gfx.setTextSize(3);
+    gfx.setTextColor(colour);
+    gfx.setCursor(VALUE_X, y);
+    gfx.print(text);
+}
+
+void displaySetup() {
+    gfx.begin();
+    gfx.setRotation(1);
+    gfx.setTextWrap(false);
+    gfx.fillScreen(C_BG);
+
+    gfx.setTextSize(4);
+    gfx.setTextColor(C_NAME);
+    gfx.setCursor(LABEL_X, 28);
+    gfx.print(ROBOT_NAME);
+
+    drawLabel(0, "state");
+    drawLabel(1, "light  L R");
+    drawLabel(2, "prox   L R");
+    drawLabel(3, "bump   F  B");
+    drawLabel(4, "firing");
+}
+
+// Called every tick, but only actually draws five times a second. Without
+// that limit the screen is the slowest thing in loop() and the robot lurches.
+unsigned long lastDrawMs = 0;
+
+void displayUpdate() {
+    if (millis() - lastDrawMs < 200) {
+        return;
+    }
+    lastDrawMs = millis();
+
+    char buf[32];
+
+    if (bleRunning) {
+        snprintf(buf, sizeof(buf), "running  s%d", sessionNumber);
+        drawValue(0, buf, C_LIVE);
+    }
+    else {
+        drawValue(0, "advertising", C_WAIT);
+    }
+
+    snprintf(buf, sizeof(buf), "%d  %d", leftLight, rightLight);
+    drawValue(1, buf, C_TEXT);
+
+    snprintf(buf, sizeof(buf), "%d  %d cm", leftProx, rightProx);
+    drawValue(2, buf, C_TEXT);
+
+    // 0 means pressed, so show the pressed ones as the loud value.
+    snprintf(buf, sizeof(buf), "%s%s  %s%s",
+             leftFrontBump  == 0 ? "L" : ".", rightFrontBump == 0 ? "R" : ".",
+             leftBackBump   == 0 ? "L" : ".", rightBackBump  == 0 ? "R" : ".");
+    drawValue(3, buf, C_TEXT);
+
+    drawValue(4, firingName, firingName[0] == '-' ? C_LABEL : C_LIVE);
+}
+</script>
 
 <script>
 "use strict";
@@ -440,17 +1324,19 @@ const LEGACY_BEHAVIOR_ALIASES = {
 const canonicalBehavior  = n  => LEGACY_BEHAVIOR_ALIASES[n] || n;
 const canonicalHierarchy = ns => ns.map(canonicalBehavior);
 
-// (guard, action) — exact EthologyRobot method names. Guard-then-action order
-// is load-bearing: the guards cache the readings their paired actions consume.
+// (guard, action) — plain function names from the flat template. They are
+// free functions in the one .ino, so there is no object to call them on.
+// Changing a name here without changing it in the template produces a sketch
+// that does not compile, which tools/check.sh now verifies against the file.
 const BEHAVIOR_CODE = {
-  escape_front:    ["collisionThreshold()",     "escapeFrontCollision()"],
-  escape_back:     ["backCollisionThreshold()", "escapeBackCollision()"],
-  avoid_object:    ["proximityThreshold()",     "avoidObject()"],
-  approach_object: ["proximityThreshold()",     "approachObject()"],
-  approach_light:  ["lightGradientThreshold()", "approachLight()"],
-  avoid_light:     ["lightGradientThreshold()", "avoidLight()"],
-  cruise_straight: ["true",                     "cruiseStraight()"],
-  cruise_arc:      ["true",                     "cruiseArc()"]
+  escape_front:    ["frontBumperHit()",     "escapeFrontCollision()"],
+  escape_back:     ["backBumperHit()",      "escapeBackCollision()"],
+  avoid_object:    ["objectNear()",         "avoidObject()"],
+  approach_object: ["objectNear()",         "approachObject()"],
+  approach_light:  ["lightOffToOneSide()",  "approachLight()"],
+  avoid_light:     ["lightOffToOneSide()",  "avoidLight()"],
+  cruise_straight: ["true",                 "cruiseStraight()"],
+  cruise_arc:      ["true",                 "cruiseArc()"]
 };
 
 const CATEGORY_VAR = {
@@ -588,153 +1474,98 @@ function buildRungs(hierarchy) {
       else if (first)          head = `if (true) {`;
       else                     head = `else if (true) {`;
     } else {
-      head = first ? `if (bot.${guard}) {` : `else if (bot.${guard}) {`;
+      head = first ? `if (${guard}) {` : `else if (${guard}) {`;
     }
 
     let note = `  // ${label}`;
     if (isCruise(key) && !last) note += "  — unreachable rungs follow";
 
-    lines.push(`  ${head}${note}`);
-    lines.push(`    bot.${action};`);
-    lines.push(`  }`);
+    // Four spaces to sit inside loop(), eight for the call, matching the
+    // template's own indentation. The splice drops these lines in verbatim.
+    lines.push(`    ${head}${note}`);
+    lines.push(`        ${action};`);
+    lines.push(`    }`);
   });
   return lines;
 }
 
-/** Preamble shared by both sketch styles: header comment, includes,
- *  declarations and the body of setup() up to the hierarchy install. */
-function sketchParts(hierarchy, sketchName, profileKey) {
-  const key     = (profileKey || activeProfile);
-  const profile = HARDWARE_PROFILES.profiles[key]
-               || HARDWARE_PROFILES.profiles[HARDWARE_PROFILES.default];
+/* ═══════════════════════════════════════════════════════════════════════════
+   GENERATION
 
-  const leftInt  = pinToInt(ROBOT_CONFIG.motor.left_pin);
-  const rightInt = pinToInt(ROBOT_CONFIG.motor.right_pin);
-  const pins     = { left_pin: leftInt, right_pin: rightInt };
+   The sketch is ONE FILE, so there is nothing to assemble. The builder fetches
+   arduino/ethology_template/ethology_template.ino — the same file that opens in
+   the Arduino IDE, with no second copy anywhere to drift from it — and
+   replaces the rungs between its two HIERARCHY markers. Nothing else changes.
 
-  const robotClass = "EthologyRobot";
-  const robotHdr   = "EthologyRobot.h";
+   That is the whole generator. No bundler, no file manifest, no PAWConfig.h
+   stamping, no ZIP: a one-file sketch needs none of it.
+   ═══════════════════════════════════════════════════════════════════════════ */
 
-  // Project headers are always included; sketch_includes adds any board
-  // library the profile needs on top. CogServo.h pulls in <Servo.h>.
-  const includes = [
-    ...(profile.sketch_includes || []).map(inc => `#include ${inc}`),
-    `#include "CogServo.h"`,
-    `#include "${robotHdr}"`,
-    // PAWConfig.h always: it carries PAW_ROBOT_ID and the trace flag too.
-    `#include "PAWConfig.h"`,
-    // CogDisplay.h only when the display is in use. The FILES ship either
-    // way, so switching this on afterwards is an edit here, not a re-download.
-    displayOn() ? `#include "CogDisplay.h"` : null
-  ].filter(Boolean).join("\n");
+const TEMPLATE_PATH = "arduino/ethology_template/ethology_template.ino";
+const HIER_BEGIN    = "    // ===== BEGIN HIERARCHY =====";
+const HIER_END      = "    // ===== END HIERARCHY =====";
 
-  // NOT a #define here. The display switches live in PAWConfig.h, which both
-  // this sketch and CogDisplay.cpp include, so the two agree. Defining them in
-  // the .ino reaches only the .ino, and the link then fails with
-  // "undefined reference to CogDisplay::setGuards".
-  const displaySwitch = displayOn()
-    ? `// Display settings are in PAWConfig.h — edit them there, not here.\n`
-    : `// No display. CogDisplay.h/.cpp and PAWConfig.h are in this folder
-// anyway: set PAW_USE_DISPLAY to 1 in PAWConfig.h, add
-//   #include "CogDisplay.h"
-// and a CogDisplay of your own if you want to add one later.\n`;
-  const servoDecl  = profile.sketch_servo_decl  ?? "CogServo driveServos;";
-  const servoBegin = fmt(profile.sketch_servo_begin ?? "", pins);
-  const botDecl    = fmt(profile.sketch_robot_decl || "{robot_class} bot;",
-                         { robot_class: robotClass });
-  const botBegin   = fmt(profile.sketch_bot_begin ||
-                         "bot.begin({left_pin}, {right_pin});", pins);
+// Fetched once and kept. generateSketch() must stay synchronous because
+// render() calls it on every edit and cannot await.
+let TEMPLATE_SRC = null;
 
-  const { human } = timestamp(new Date());
-  const listing = hierarchy
-    .map((k, i) => `    ${i+1}. ${BEHAVIOR_MAP[k][0]}`).join("\n");
-
-  return {
-    includes,
-    decls: [servoDecl, botDecl,
-            displayOn() ? "CogDisplay display;" : null
-           ].filter(Boolean).join("\n"),
-    display: displayOn(),
-    setupBody: [
-      "  Serial.begin(9600);",
-      displayOn() ? "  display.begin();" : null,
-      servoBegin ? `  ${servoBegin}` : null,
-      `  ${botBegin}`,
-      needsSeed(hierarchy) ? "" : null,
-      needsSeed(hierarchy)
-        ? "  // Cruise Arc flips a coin each tick. Without a seed, random()\n" +
-          "  // repeats the same sequence after every reset, so every robot\n" +
-          `  // would arc identically. ${profile.sketch_seed_pin || "A5"} must be left UNCONNECTED —\n` +
-          "  // a floating analog input is the entropy source.\n" +
-          `  randomSeed(analogRead(${profile.sketch_seed_pin || "A5"}) ^ micros());`
-        : null
-    ].filter(v => v !== null).join("\n"),
-    displaySwitch,
-    header:
-`/*
-  ${sketchName}
-  Generated by Hierarchy Builder v${APP_VERSION} (build ${BUILD_ID}) — ${human}
-  Board/shield: ${profile.label || key}
-
-  Hierarchy (highest priority first):
-${listing}
-*/
-`
-  };
+function checkTemplate(text) {
+  // Fail loudly rather than shipping a sketch with the rungs missing.
+  if (!text || !text.includes(HIER_BEGIN) || !text.includes(HIER_END)) {
+    throw new Error("template is missing its HIERARCHY markers");
+  }
+  return text;
 }
 
-/**
- * The downloadable sketch: the student's hierarchy written out as if/else
- * rungs directly in loop(). No BLE, nothing installed in EthologyRobot.
- *
- * This is the "teach the code" artifact. EthologyRobot::hierarchy() does the
- * same arbitration inside a loop over a table; here it is on the page, so the
- * point of a subsumption hierarchy is visible — priority IS the order of the
- * branches, and a rung runs only when every rung above it declined.
- *
- * Rung rules (buildRungs): first rung `if`, later rungs `else if`; a cruise
- * behaviour is a bare `else` only when last, otherwise `if (true)` or
- * `else if (true)` so a misplaced cruise still compiles and the dead rungs
- * below it are observable on the robot; a cruise-only hierarchy is the lone
- * `if (true)`.
- *
- * Because no hierarchy is installed, lastFiredIndex() stays -1 and guardMet()
- * would describe rungs the robot is not arbitrating — so the display shows
- * status only here, whatever PAW_DISPLAY_DEV says. The full HUD belongs to the
- * BLE receiver, which installs the hierarchy it is sent.
- */
-function generateSketchInline(hierarchy, sketchName, profileKey) {
-  const p     = sketchParts(hierarchy, sketchName, profileKey);
+async function loadTemplate() {
+  if (TEMPLATE_SRC !== null) return TEMPLATE_SRC;
+
+  // The template is carried in the page, so opening index.html straight off
+  // the disk works — no web server, which matters in a lab. The copy is put
+  // there by tools/embed-template.py and tools/check.sh fails if it has
+  // drifted from arduino/ethology_template/ethology_template.ino.
+  const el = document.getElementById("sketch-template");
+  const inline = el ? el.textContent.trim() : "";
+  if (inline) {
+    TEMPLATE_SRC = checkTemplate(inline);
+    return TEMPLATE_SRC;
+  }
+
+  // Nothing embedded: fall back to the file on disk. Needs an http origin.
+  const res = await fetch(TEMPLATE_PATH, { cache: "no-store" });
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  TEMPLATE_SRC = checkTemplate(await res.text());
+  return TEMPLATE_SRC;
+}
+
+// Which way the light sensor reads is the only setting left, and in a flat
+// sketch it is a line of code rather than a #define in a header. Anchored to
+// the start of a line so the explanation above it is left alone.
+function stampLightMode(text) {
+  const wanted = lightMode === "bright"
+    ? "return map(raw, 0, 1023, 0, 100);"
+    : "return map(raw, 0, 1023, 100, 0);";
+  const re = /^(\s*)return map\(raw, 0, 1023, \d+, \d+\);$/m;
+  if (!re.test(text)) {
+    throw new Error("template has no readLight() map line to set");
+  }
+  return text.replace(re, (_m, indent) => indent + wanted);
+}
+
+/** The complete sketch: the template with this hierarchy spliced into it. */
+function generateSketch(hierarchy) {
   const rungs = buildRungs(hierarchy).join("\n");
-
-  const setupTail = p.display ? "\n\n  display.setStatus(\"RUNNING\");" : "";
-  const loopTail  = p.display ? "\n\n  display.updateStatus();" : "";
-
-  return (
-`${p.header}
-${p.displaySwitch}${p.includes}
-
-${p.decls}
-
-void setup() {
-${p.setupBody}${setupTail}
-}
-
-void loop() {
-  // Sense first. readSensors() halts the motors and samples every sensor once,
-  // so every condition and every behavior below sees the same reading. The
-  // conditions read cached values only — without this line they never update.
-  bot.readSensors();
-
-  // Highest priority first. The first rung whose condition is met wins; every
-  // rung below it is skipped this tick.
-${rungs}${loopTail}
-}
-`);
-}
-
-function generateSketch(hierarchy, sketchName, profileKey) {
-  return generateSketchInline(hierarchy, sketchName, profileKey);
+  if (TEMPLATE_SRC === null) {
+    // Not fetched yet, or unreachable (opened over file://). Show the part the
+    // builder writes rather than nothing at all; the download says why.
+    return rungs + "\n";
+  }
+  const a = TEMPLATE_SRC.indexOf(HIER_BEGIN);
+  const b = TEMPLATE_SRC.indexOf(HIER_END);
+  const spliced = TEMPLATE_SRC.slice(0, a + HIER_BEGIN.length) + "\n"
+                + rungs + "\n"
+                + TEMPLATE_SRC.slice(b);
+  return stampLightMode(spliced).replace(/\n*$/, "\n");
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -757,7 +1588,7 @@ function generateSketch(hierarchy, sketchName, profileKey) {
 // Bumped whenever index.html changes. Shown in the footer and named in the
 // download confirmation — a stale cached page is otherwise indistinguishable
 // from a bug in the bundler.
-const BUILD_ID = "2026-09-22.1856";
+const BUILD_ID = "2026-12-30.1426";
 
 // The release version, MAJOR.MINOR.PATCH. See VERSIONING.md for when each part
 // changes; the short form is "MAJOR if anything already flashed, downloaded or
@@ -767,7 +1598,7 @@ const BUILD_ID = "2026-09-22.1856";
 //
 // BUILD_ID is separate on purpose: it changes on every edit to this file and
 // exists to catch stale caches. The version changes on releases.
-const APP_VERSION = "1.0.1";
+const APP_VERSION = "2.0.0";
 
 const FIRMWARE_DIR = "firmware/ethology/";
 const DISPLAY_DIR  = "firmware/display/";
@@ -972,18 +1803,6 @@ async function buildBleZip(stem, robotId) {
  * Assemble the sketch folder. Arduino requires the .ino basename to match its
  * folder name, so both come from the same stem.
  */
-async function buildSketchZip(hierarchy, stem) {
-  const enc      = new TextEncoder();
-  const dec      = new TextDecoder();
-  const firmware = await fetchFirmware();
-  const entries  = [
-    { name:`${stem}/${stem}.ino`, data:enc.encode(generateSketch(hierarchy, `${stem}.ino`)) },
-    ...firmware.map(f => f.name === "PAWConfig.h"
-      ? { name:`${stem}/PAWConfig.h`, data:enc.encode(stampConfig(dec.decode(f.data))) }
-      : { name:`${stem}/${f.name}`,   data:f.data })
-  ];
-  return zipStore(entries);
-}
 
 /* ═══════════════════════════════════════════════════════════════════════════
    SEND OVER BLE
@@ -1200,7 +2019,7 @@ function validate() {
   // the BLE receiver installs one. Say so rather than let a downloaded folder
   // show status alone with no explanation.
   const hud = displayMode === "hud"
-    ? " Full HUD applies to Send over BLE; a downloaded sketch folder shows status only."
+    ? " Full HUD applies to Send over BLE only; the downloaded sketch has no display code at all."
     : "";
   return { tone:"ok",
     msg:`${h.length} behavior${h.length === 1 ? "" : "s"}, cruise last.${light}${hud}` };
@@ -1231,7 +2050,7 @@ function render() {
     ? `Send this hierarchy to ${robotName()} over Bluetooth`
     : "Needs Chrome or Edge over https or localhost";
   els.download.title =
-    "Download the project folder for this hierarchy without using Bluetooth";
+    "Download this hierarchy as one .ino file, without using Bluetooth";
 
   if (state.hierarchy.length) {
     els.code.innerHTML = highlight(generateSketch(state.hierarchy, currentName()));
@@ -1286,24 +2105,88 @@ function saveBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-async function downloadFolder() {
+/* ═══════════════════════════════════════════════════════════════════════════
+   THE BLE RECEIVER
+
+   Same template, same behaviours, same drive() — assembled differently. The
+   harness is spliced in at four anchors that already exist in the template,
+   so the template needs no extra markers and the downloaded sketch carries no
+   Bluetooth code at all.
+
+   The behaviours exist in exactly ONE place for both outputs. That is the
+   whole point: PORTING-NOTES records two separate occasions when a second
+   copy of this logic drifted from the first.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+const A_INC   = "#include <Servo.h>";
+const A_SETUP = "void setup() {";
+const A_READY = '    Serial.println("Ethology robot ready.");';
+
+let HARNESS_SRC = null;
+
+function loadHarness() {
+  if (HARNESS_SRC !== null) return HARNESS_SRC;
+  const el = document.getElementById("ble-harness");
+  const text = el ? el.textContent.trim() : "";
+  if (!text) throw new Error("the BLE harness is not embedded in this page");
+  HARNESS_SRC = text;
+  return HARNESS_SRC;
+}
+
+/** The receiver sketch: the template plus the harness, for one robot. */
+function generateBleSketch(robot) {
+  const tpl = TEMPLATE_SRC;
+  const har = loadHarness();
+  if (tpl === null) throw new Error("template not loaded");
+
+  for (const a of [A_INC, A_SETUP, A_READY, HIER_BEGIN, HIER_END]) {
+    // A renamed or duplicated anchor would splice into the wrong place and
+    // produce a sketch that fails on the student's machine, not here.
+    if (tpl.split(a).length - 1 !== 1) {
+      throw new Error(`template anchor is missing or repeated: ${a.trim()}`);
+    }
+  }
+
+  let s = tpl.replace(A_INC, A_INC + "\n#include <ArduinoBLE.h>"
+                                   + "\n#include <Arduino_GigaDisplay_GFX.h>");
+  s = s.replace(A_SETUP, har.replace(/\s+$/, "") + "\n\n\n" + A_SETUP);
+  s = s.replace(A_READY, A_READY + "\n    displaySetup();\n    bleSetup();");
+
+  const a = s.indexOf(HIER_BEGIN), b = s.indexOf(HIER_END);
+  const body = "\n    bleTick();\n"
+             + "    if (bleRunning) {\n"
+             + "        runHierarchy();\n"
+             + "    }\n"
+             + "    displayUpdate();\n";
+  s = s.slice(0, a + HIER_BEGIN.length) + body + s.slice(b);
+
+  const named = s.replace('const char* ROBOT_NAME = "RobotA";',
+                          `const char* ROBOT_NAME = "${robotName()}";`);
+  if (named === s && robotName() !== "RobotA") {
+    throw new Error("could not set the robot name in the harness");
+  }
+  return stampLightMode(named).replace(/\n*$/, "\n");
+}
+
+async function downloadSketch() {
   if (!state.hierarchy.length) {
     setStatus("Add at least one behavior first.", "warn");
     return;
   }
   const stem = `hierarchy_${timestamp(new Date()).stamp}`;
   els.download.disabled = true;
-  setStatus("Assembling sketch folder…");
+  setStatus("Writing sketch\u2026");
   try {
-    saveBlob(await buildSketchZip(state.hierarchy, stem), `${stem}.zip`);
-    setStatus(`Downloaded ${stem}.zip — unzip it, then open ${stem}.ino.`);
+    await loadTemplate();
+    const src = generateSketch(state.hierarchy);
+    saveBlob(new Blob([src], { type:"text/plain" }), `${stem}.ino`);
+    setStatus(`Downloaded ${stem}.ino \u2014 open it in the Arduino IDE, which `
+            + `will offer to put it in a folder of its own. Build ${BUILD_ID}.`);
   } catch (err) {
-    // Almost always one of two things: the page was opened from the file
-    // system (fetch has no origin), or firmware/ethology/ is missing.
     const local = location.protocol === "file:";
     setStatus(local
-      ? "Can't read the firmware sources from a local file. Serve the folder over http — python3 -m http.server — or use the hosted page."
-      : `Couldn't load the firmware sources (${err.message}). Copy code still works.`,
+      ? "Can't read the sketch template from a local file. Serve the folder over http \u2014 python3 -m http.server \u2014 or use the hosted page."
+      : `Couldn't load the sketch template (${err.message}).`,
       "warn");
   } finally {
     els.download.disabled = false;
@@ -1313,17 +2196,16 @@ async function downloadFolder() {
 async function downloadBleReceiver() {
   const stem = `ethology_ble_${robotName().toLowerCase()}`;
   els.ble.disabled = true;
-  setStatus(`Assembling receiver sketch for ${robotName()}…`);
+  setStatus(`Writing receiver sketch for ${robotName()}\u2026`);
   try {
-    const blob = await buildBleZip(stem, activeRobot);
-    saveBlob(blob, `${stem}.zip`);
-    setStatus(`Downloaded ${stem}.zip — ${bleFileCount} files, build ${BUILD_ID}. ` +
-              `Flash it to ${robotName()}, then send hierarchies from here.`);
+    await loadTemplate();
+    const src = generateBleSketch(activeRobot);
+    saveBlob(new Blob([src], { type:"text/plain" }), `${stem}.ino`);
+    setStatus(`Downloaded ${stem}.ino \u2014 one file, build ${BUILD_ID}. `
+            + `Install the ArduinoBLE library, flash it to ${robotName()}, `
+            + `then send hierarchies from here.`);
   } catch (err) {
-    const local = location.protocol === "file:";
-    setStatus(local
-      ? "Can't read the firmware sources from a local file. Serve the folder over http — python3 -m http.server."
-      : `Couldn't assemble the receiver sketch (${err.message}).`, "warn");
+    setStatus(`Couldn't write the receiver sketch (${err.message}).`, "warn");
   } finally {
     els.ble.disabled = false;
   }
@@ -1497,7 +2379,7 @@ els.remove.addEventListener("click", removeSel);
 els.up.addEventListener("click", () => move(-1));
 els.down.addEventListener("click", () => move(1));
 els.clear.addEventListener("click", clearAll);
-els.download.addEventListener("click", downloadFolder);
+els.download.addEventListener("click", downloadSketch);
 els.send.addEventListener("click", sendHierarchy);
 els.ble.addEventListener("click", downloadBleReceiver);
 els.copy.addEventListener("click", copyCode);
@@ -1545,6 +2427,19 @@ buildBoardPicker();
 applyTheme(THEMES[saved] ? saved : "phosphor");
 rebuildPool();
 render();
+
+/* Pull the template in at startup so the code pane shows the real sketch
+   rather than just the rungs, and so a missing or marker-less template is
+   reported now instead of at the moment a student presses Download. */
+loadTemplate()
+  .then(() => render())
+  .catch(err => {
+    const local = location.protocol === "file:";
+    setStatus(local
+      ? "Opened from the file system, so the sketch template can't be read. Serve the folder over http \u2014 python3 -m http.server \u2014 or use the hosted page. The hierarchy below is still correct."
+      : `Sketch template unavailable (${err.message}). The hierarchy below is correct, but Download will not work.`,
+      "warn");
+  });
 </script>
 </body>
 </html>
